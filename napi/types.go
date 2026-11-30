@@ -160,6 +160,11 @@ const (
 	Float64Array      TypedArrayType = C.napi_float64_array
 	BigInt64Array     TypedArrayType = C.napi_bigint64_array
 	BigUint64Array    TypedArrayType = C.napi_biguint64_array
+	// Float16Array is reported by every engine that ships JS Float16Array
+	// (Node.js 24 and newer). Its element size is 2 bytes, not 1: the binding
+	// used to fall through to "unknown -> one byte" and halve the []byte view
+	// GetTypedArrayInfo hands out for such a view.
+	Float16Array TypedArrayType = C.napi_float16_array
 )
 
 // ValueType mirrors napi_valuetype (the result of the JS typeof operator,

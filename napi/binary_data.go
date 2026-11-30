@@ -5,7 +5,10 @@ package napi
 */
 import "C"
 
-import "unsafe"
+import (
+	"strconv"
+	"unsafe"
+)
 
 // This file covers ArrayBuffer, TypedArray, DataView (js_native_api.h) and
 // node:Buffer (node_api.h).
@@ -181,28 +184,42 @@ func GetTypedArrayInfo(env Env, typedArray Value) (TypedArrayInfo, error) {
 	if st != C.napi_ok {
 		return TypedArrayInfo{}, errOf(env, Status(st))
 	}
+	size, known := elementSize(TypedArrayType(typ))
+	if !known {
+		// Guessing here would hand the caller a []byte of the wrong length:
+		// the engine reported a kind this package does not know the width of,
+		// and Data is derived from it.
+		return TypedArrayInfo{}, &StatusError{
+			Code:    StatusGenericFailure,
+			Message: "typed array kind " + strconv.Itoa(int(typ)) + " is not known to this binding; refusing to guess its element size",
+		}
+	}
 	return TypedArrayInfo{
 		Type:        TypedArrayType(typ),
 		Length:      uint64(length),
-		Data:        byteSlice(p, uint64(length)*elementSize(TypedArrayType(typ))),
+		Data:        byteSlice(p, uint64(length)*size),
 		ArrayBuffer: arrayBuffer,
 		ByteOffset:  uint64(byteOffset),
 	}, nil
 }
 
-// elementSize returns the byte size of one element of a typed array kind.
-func elementSize(t TypedArrayType) uint64 {
+// elementSize returns the byte size of one element of a typed array kind. The
+// second result reports whether the kind is known at all: an unknown one must
+// not be guessed, because GetTypedArrayInfo turns this size into the length of
+// the []byte it returns. Float16Array (napi_float16_array, Node.js 24+) was
+// missing here, so every f16 view came back with half of its bytes.
+func elementSize(t TypedArrayType) (uint64, bool) {
 	switch t {
 	case Int8Array, Uint8Array, Uint8ClampedArray:
-		return 1
-	case Int16Array, Uint16Array:
-		return 2
+		return 1, true
+	case Int16Array, Uint16Array, Float16Array:
+		return 2, true
 	case Int32Array, Uint32Array, Float32Array:
-		return 4
+		return 4, true
 	case Float64Array, BigInt64Array, BigUint64Array:
-		return 8
+		return 8, true
 	default:
-		return 1
+		return 0, false
 	}
 }
 

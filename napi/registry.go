@@ -151,6 +151,8 @@ func recoverToLog(what string) {
 //export napiGoExecuteCallback
 func napiGoExecuteCallback(cEnv C.napi_env, cInfo C.napi_callback_info) C.napi_value {
 	env := Env(cEnv)
+	mark, rec := scopeGuard(env)
+	defer closeLeftoverScopes(env, rec, mark)
 	defer recoverToJS(env)
 
 	var data unsafe.Pointer
@@ -176,6 +178,8 @@ func napiGoExecuteCallback(cEnv C.napi_env, cInfo C.napi_callback_info) C.napi_v
 //export napiGoGetterCallback
 func napiGoGetterCallback(cEnv C.napi_env, cInfo C.napi_callback_info) C.napi_value {
 	env := Env(cEnv)
+	mark, rec := scopeGuard(env)
+	defer closeLeftoverScopes(env, rec, mark)
 	defer recoverToJS(env)
 
 	var data unsafe.Pointer
@@ -201,6 +205,8 @@ func napiGoGetterCallback(cEnv C.napi_env, cInfo C.napi_callback_info) C.napi_va
 //export napiGoSetterCallback
 func napiGoSetterCallback(cEnv C.napi_env, cInfo C.napi_callback_info) C.napi_value {
 	env := Env(cEnv)
+	mark, rec := scopeGuard(env)
+	defer closeLeftoverScopes(env, rec, mark)
 	defer recoverToJS(env)
 
 	var data unsafe.Pointer
@@ -346,8 +352,8 @@ func napiGoAsyncCleanupHook(cHandle C.napi_async_cleanup_hook_handle, cArg unsaf
 		}
 	}()
 
-	fn, ok := loadBox(cArg).(AsyncCleanupHookFunc)
-	if !ok || fn == nil {
+	payload, ok := loadBox(cArg).(*asyncCleanupHook)
+	if !ok || payload.fn == nil {
 		fmt.Fprintf(os.Stderr, "node-api: async cleanup hook has no Go function\n")
 		return
 	}
@@ -358,7 +364,10 @@ func napiGoAsyncCleanupHook(cHandle C.napi_async_cleanup_hook_handle, cArg unsaf
 			freeBox(cArg)
 		}
 	}
-	fn(AsyncCleanupHookHandle(cHandle))
+	// Hand the closure the *token*: that is what RemoveAsyncCleanupHook
+	// accepts, and it keeps the hook's identity stable even if the engine has
+	// already recycled its own handle address.
+	payload.fn(AsyncCleanupHookHandle(payload.token))
 }
 
 // asyncWorkData carries the user callbacks of an async work item. owner is
@@ -391,6 +400,8 @@ func napiGoAsyncExecute(cEnv C.napi_env, cData unsafe.Pointer) {
 //export napiGoAsyncComplete
 func napiGoAsyncComplete(cEnv C.napi_env, cStatus C.napi_status, cData unsafe.Pointer) {
 	env := Env(cEnv)
+	mark, rec := scopeGuard(env)
+	defer closeLeftoverScopes(env, rec, mark)
 	defer recoverToJS(env)
 	d, ok := loadBox(cData).(*asyncWorkData)
 	if !ok {
@@ -458,6 +469,10 @@ func napiGoTSFNCallJs(cEnv C.napi_env, cJsCallback C.napi_value, cContext, cData
 	}
 
 	env := Env(cEnv)
+	// Node.js dispatches a payload inside CallIntoModule too, so the scope
+	// balancing applies here as well.
+	mark, rec := scopeGuard(env)
+	defer closeLeftoverScopes(env, rec, mark)
 	func() {
 		// Registered in an inner frame so that a panic from the user closure
 		// surfaces as a JS exception instead of only a log line.

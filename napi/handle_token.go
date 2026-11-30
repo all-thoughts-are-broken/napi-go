@@ -130,6 +130,70 @@ func (s *tokenSet) put(owner *envRecord, engine unsafe.Pointer) unsafe.Pointer {
 // just went away.
 type envRecord struct {
 	env Env
+
+	// scopes records the handle scopes this binding opened for the environment
+	// and has not closed yet, in the order they were opened. Node.js checks
+	// after every callback that the number of open handle scopes is back where
+	// it was and aborts the process when it is not (js_native_api_v8.h:94,
+	// CHECK_EQ(open_handle_scopes, ...)), so the trampolines use this list to
+	// close whatever a callback left behind instead of letting Node.js kill the
+	// process — including right after an error that told the caller its close
+	// had been refused.
+	mu     sync.Mutex
+	scopes []openScope
+}
+
+// openScope is one scope the binding opened and has not closed yet.
+type openScope struct {
+	kind   scopeKind
+	engine unsafe.Pointer
+	token  unsafe.Pointer
+}
+
+type scopeKind uint8
+
+const (
+	scopeHandle scopeKind = iota
+	scopeEscapable
+)
+
+// scopeMark is the depth to restore to: everything opened after it was opened
+// by the callback that is running now.
+func (r *envRecord) scopeMark() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.scopes)
+}
+
+func (r *envRecord) pushScope(s openScope) {
+	r.mu.Lock()
+	r.scopes = append(r.scopes, s)
+	r.mu.Unlock()
+}
+
+// popScope drops the scope identified by tok, if it is still recorded.
+func (r *envRecord) popScope(tok unsafe.Pointer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.scopes) - 1; i >= 0; i-- {
+		if r.scopes[i].token == tok {
+			r.scopes = append(r.scopes[:i], r.scopes[i+1:]...)
+			return
+		}
+	}
+}
+
+// takeScopeAbove removes and returns the innermost scope recorded at or after
+// mark.
+func (r *envRecord) takeScopeAbove(mark int) (openScope, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.scopes) <= mark {
+		return openScope{}, false
+	}
+	s := r.scopes[len(r.scopes)-1]
+	r.scopes = r.scopes[:len(r.scopes)-1]
+	return s, true
 }
 
 // liveEnvs holds the record of every environment whose shutdown hook is
