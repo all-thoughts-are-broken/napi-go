@@ -19,6 +19,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`GetTypedArrayInfo` described a `Float16Array` as half its real size.**
+  `elementSize` had no entry for `napi_float16_array` and fell through to the
+  "unknown kind" default of one byte per element, so the `[]byte` returned for a
+  four-element f16 view covered 4 of its 8 bytes. Go code that read the elements
+  through it either saw only the first half or panicked (`index out of range [4]
+  with length 4`). Measured on Node.js 24.10 and 26.13 — the releases that ship
+  JS `Float16Array` — with the example addon: `typedArraySum([1,2,3,4])` summed
+  124 instead of 258. The kind now maps to its two bytes, and a kind this
+  binding does not know is an error rather than a guess, because that size is
+  what turns `Length` into the length of the view.
+- **A stale async-cleanup-hook handle silently cancelled a live hook.** The
+  caller's handle used to be the engine's `napi_async_cleanup_hook_handle`, i.e.
+  a raw pointer, and the liveness set was keyed on it. The engine recycles that
+  address immediately — measured on glibc: the very next add after a remove got
+  the same pointer back, on every one of Node.js 20, 22, 24 and 26, from the
+  first round; Windows' LFH needs 2 to 92 rounds, but gets there too. Removing
+  through the stale value answered `napi_ok`, took the *new* hook out of the
+  environment's cleanup queue so that it never ran, and released its Go closure
+  as well. The handle is now a token, like every other handle family, so
+  "already removed" is decided instead of left to the allocator; the trampoline
+  hands the closure the token, which is what `RemoveAsyncCleanupHook` accepts.
+- **Deleting an `AsyncWork` after its environment had shut down killed the
+  process.** `napi_delete_async_work` → `~Work` → `~AsyncResource` releases a
+  `v8::Global` that belongs to the environment's destroyed isolate: SIGSEGV on
+  Linux and macOS, `0xC0000028` on Windows, 5 of 5 runs, Node.js 20/22/24/26. A
+  hand-written C addon crashes the same way, so the engine's contract is "delete
+  the item before its environment goes away"; what was missing is that the
+  binding's state machine said the delete was legal. `AsyncWork` now records the
+  environment that created it and `Delete`, `Queue` and `Cancel` answer with
+  `napi_invalid_arg` once that environment has shut down instead of forwarding
+  the handle.
+- **A callback that left a handle scope open aborted the process.** Node.js
+  asserts after every callback that `open_handle_scopes` is what it was before
+  the callback (`js_native_api_v8.h:94`, `CHECK_EQ`) and aborts otherwise. That
+  included the documented error path: closing a plain scope through
+  `CloseEscapableHandleScope` is correctly refused with `napi_invalid_arg`, and
+  the process then died at the end of the very callback that reported it, where
+  no error can reach the caller. The trampolines now take the scope depth at
+  entry and close, innermost first, whatever the callback left behind — the
+  values in those scopes are dead once it returns — and say so on stderr. Node
+  also checks callback scopes the same way.
+
 - **An addon held only by a Worker crashed the process when the Worker
   exited.** Node.js closes an addon's library handle when the environment that
   loaded it is destroyed; if nothing else holds the library it is unmapped, and

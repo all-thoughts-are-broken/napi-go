@@ -224,31 +224,40 @@ func RemoveEnvCleanupHook(tok *CleanupHookToken) error {
 	return nil
 }
 
-// asyncCleanupBoxes maps a live async cleanup hook handle to the box holding
-// its Go closure. Node never invokes the callback of a hook that was removed,
-// so RemoveAsyncCleanupHook must free the box itself — otherwise every removed
+// asyncCleanupTokens is the liveness set for async cleanup hooks, on the same
+// pattern as every other handle family in this package.
+//
+// The caller's handle used to be the engine's napi_async_cleanup_hook_handle,
+// i.e. a raw pointer, and the liveness set was keyed on it. The engine recycles
+// that address immediately — measured on glibc: the very next add after a
+// remove got the same pointer back, on every one of four Node.js releases — so
+// a stale (already removed) handle named the *next* hook. Removing through it
+// answered napi_ok and silently took the live hook out of the environment's
+// cleanup queue, so that hook never ran; its Go closure was released as well.
+// With a token the stale value keeps naming the hook it was issued for, and a
+// second removal is decided rather than probabilistic.
+var asyncCleanupTokens = newTokenSet("async cleanup hook")
+
+// asyncCleanupHook is what a hook's box holds: the user closure and the
+// caller-facing token. The engine only ever hands the trampoline its own
+// handle, so the token travels in the box to be given back to the closure.
+type asyncCleanupHook struct {
+	fn    AsyncCleanupHookFunc
+	token unsafe.Pointer
+}
+
+// asyncCleanupBoxes maps a *live* engine handle to the box holding its closure.
+// Node never invokes the callback of a hook that was removed, so
+// RemoveAsyncCleanupHook must free the box itself — otherwise every removed
 // hook would leak a box plus its cgo handle. Both the remover and the
 // trampoline claim the mapping with LoadAndDelete, so whichever runs first
 // frees exactly once.
-var asyncCleanupBoxes sync.Map // AsyncCleanupHookHandle -> unsafe.Pointer
-
-// asyncCleanupLive tracks handles whose engine-side object has not been
-// deleted yet. It is deliberately a *different* set from asyncCleanupBoxes:
-// the Go closure is released as soon as the hook runs, but the engine handle
-// outlives that — napi_remove_async_cleanup_hook is a bare `delete handle`
-// whose validity cannot be probed, so a second call is a double free
-// (measured: exit 0xC0000028). The engine also requires the addon to call
-// napi_remove_async_cleanup_hook after the hook fires: the handle's destructor
-// is what runs AsyncCleanupHookInfo::done_cb_ and releases the environment's
+//
+// The engine also requires the addon to call napi_remove_async_cleanup_hook
+// after the hook fires: the handle's destructor is what runs
+// AsyncCleanupHookInfo::done_cb_ and releases the environment's
 // pending-request counter, so skipping it hangs environment teardown.
-var asyncCleanupLive sync.Map // AsyncCleanupHookHandle -> unsafe.Pointer
-
-func takeAsyncCleanupBox(h AsyncCleanupHookHandle) unsafe.Pointer {
-	if box, ok := asyncCleanupBoxes.LoadAndDelete(h); ok {
-		return box.(unsafe.Pointer)
-	}
-	return nil
-}
+var asyncCleanupBoxes sync.Map // engine handle -> unsafe.Pointer
 
 // AddAsyncCleanupHook registers fn to run on environment shutdown; unlike
 // env cleanup hooks it may run on another thread and supports asynchronous
@@ -265,38 +274,49 @@ func takeAsyncCleanupBox(h AsyncCleanupHookHandle) unsafe.Pointer {
 // registration and that drain run on the environment's JS thread — so the
 // store is ordered before any possible callback.
 func AddAsyncCleanupHook(env Env, fn AsyncCleanupHookFunc) (AsyncCleanupHookHandle, error) {
-	box := boxHandle(fn)
+	payload := &asyncCleanupHook{fn: fn}
+	box := boxHandle(payload)
 	var handle C.napi_async_cleanup_hook_handle
 	st := C.napi_add_async_cleanup_hook(C.napi_env(env), C.napi_async_cleanup_hook(C.napiGoAsyncCleanupHook), box, &handle)
 	if st != C.napi_ok {
 		freeBox(box)
 		return nil, errOf(env, Status(st))
 	}
-	h := AsyncCleanupHookHandle(handle)
-	asyncCleanupBoxes.Store(h, box)
-	asyncCleanupLive.Store(h, box)
-	return h, nil
+	engine := AsyncCleanupHookHandle(handle)
+	// The token is issued after the engine call, and the box is published to
+	// the trampoline's map before the callback can run: registration and the
+	// drain both happen on the environment's JS thread, and the queue is only
+	// drained during teardown.
+	payload.token = asyncCleanupTokens.issue(env, unsafe.Pointer(engine))
+	asyncCleanupBoxes.Store(engine, box)
+	return AsyncCleanupHookHandle(payload.token), nil
 }
 
 // RemoveAsyncCleanupHook completes (or cancels) a hook registered with
 // AddAsyncCleanupHook, releasing its Go closure and the engine handle.
 //
 // It is a no-op error — not a crash — to call this twice, or to call it for a
-// handle this package never issued. The engine implements the underlying call
+// handle this package never issued, and that now holds even when the engine has
+// meanwhile recycled the address of the deleted handle: the caller's handle is
+// a token, not the engine's pointer. The engine implements the underlying call
 // as `delete handle` with no validity check, so liveness is enforced here.
 func RemoveAsyncCleanupHook(handle AsyncCleanupHookHandle) error {
 	if handle == nil {
 		return &StatusError{Code: StatusInvalidArg}
 	}
-	if _, live := asyncCleanupLive.LoadAndDelete(handle); !live {
+	raw, live := asyncCleanupTokens.retire(unsafe.Pointer(handle))
+	if !live {
 		return &StatusError{
 			Code:    StatusInvalidArg,
 			Message: "async cleanup hook handle is not live (already removed, or not issued by AddAsyncCleanupHook)",
 		}
 	}
-	if box := takeAsyncCleanupBox(handle); box != nil {
-		freeBox(box)
+	engine := AsyncCleanupHookHandle(raw)
+	if box, ok := asyncCleanupBoxes.LoadAndDelete(engine); ok {
+		if p, ok := box.(unsafe.Pointer); ok {
+			freeBox(p)
+		}
 	}
-	st := C.napi_remove_async_cleanup_hook(C.napi_async_cleanup_hook_handle(handle))
+	st := C.napi_remove_async_cleanup_hook(C.napi_async_cleanup_hook_handle(engine))
 	return errOf(nil, Status(st))
 }

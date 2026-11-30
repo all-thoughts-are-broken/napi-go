@@ -63,7 +63,7 @@ func OpenHandleScope(env Env) (HandleScope, error) {
 	if raw == nil {
 		return nil, nil
 	}
-	return HandleScope(handleScopeTokens.issue(env, unsafe.Pointer(raw))), nil
+	return HandleScope(openScopeToken(handleScopeTokens, env, scopeHandle, unsafe.Pointer(raw))), nil
 }
 
 // CloseHandleScope closes a scope opened with OpenHandleScope. Closing the
@@ -74,6 +74,7 @@ func CloseHandleScope(env Env, scope HandleScope) error {
 	if !live {
 		return staleScopeErr("handle scope")
 	}
+	forgetScope(env, unsafe.Pointer(scope))
 	st := C.napi_close_handle_scope(C.napi_env(env), C.napi_handle_scope(raw))
 	return errOf(env, Status(st))
 }
@@ -87,7 +88,7 @@ func OpenEscapableHandleScope(env Env) (EscapableHandleScope, error) {
 	if raw == nil {
 		return nil, nil
 	}
-	return EscapableHandleScope(escapableScopeTokens.issue(env, unsafe.Pointer(raw))), nil
+	return EscapableHandleScope(openScopeToken(escapableScopeTokens, env, scopeEscapable, unsafe.Pointer(raw))), nil
 }
 
 func CloseEscapableHandleScope(env Env, scope EscapableHandleScope) error {
@@ -95,6 +96,7 @@ func CloseEscapableHandleScope(env Env, scope EscapableHandleScope) error {
 	if !live {
 		return staleScopeErr("escapable handle scope")
 	}
+	forgetScope(env, unsafe.Pointer(scope))
 	st := C.napi_close_escapable_handle_scope(C.napi_env(env), C.napi_escapable_handle_scope(raw))
 	return errOf(env, Status(st))
 }
@@ -109,6 +111,71 @@ func EscapeHandle(env Env, scope EscapableHandleScope, escapee Value) (Value, er
 	var result Value
 	st := C.napi_escape_handle(C.napi_env(env), C.napi_escapable_handle_scope(raw), C.napi_value(escapee), (*C.napi_value)(unsafe.Pointer(&result)))
 	return result, errOf(env, Status(st))
+}
+
+// openScopeToken issues the caller-facing handle for a scope and records the
+// scope in its environment, so a callback that returns without closing it can
+// be cleaned up instead of aborting the process.
+func openScopeToken(s *tokenSet, env Env, kind scopeKind, engine unsafe.Pointer) unsafe.Pointer {
+	rec := trackEnv(env)
+	tok := s.put(rec, engine)
+	if rec != nil {
+		rec.pushScope(openScope{kind: kind, engine: engine, token: tok})
+	}
+	return tok
+}
+
+// forgetScope drops a scope the caller closed from its environment's record.
+func forgetScope(env Env, tok unsafe.Pointer) {
+	if rec, ok := liveEnvs.Load(env); ok {
+		rec.(*envRecord).popScope(tok)
+	}
+}
+
+// scopeGuard takes the depth to return to before a callback runs.
+func scopeGuard(env Env) (mark int, rec *envRecord) {
+	rec = trackEnv(env)
+	if rec == nil {
+		return 0, nil
+	}
+	return rec.scopeMark(), rec
+}
+
+// closeLeftoverScopes closes, innermost first, the scopes the callback opened
+// and did not close, and reports how many it had to close.
+//
+// Node.js asserts after every callback that `open_handle_scopes` is what it was
+// before the callback (js_native_api_v8.h:94) and aborts the process otherwise.
+// That turns "opened a scope and forgot to close it" — or the binding correctly
+// refusing a close that named the wrong kind of scope — into a SIGABRT at the
+// end of the callback, where no error can reach the caller. The values created
+// inside those scopes are dead once the callback returns anyway, so closing
+// them here restores what the engine expects without losing anything.
+func closeLeftoverScopes(env Env, rec *envRecord, mark int) int {
+	if rec == nil {
+		return 0
+	}
+	n := 0
+	for {
+		s, ok := rec.takeScopeAbove(mark)
+		if !ok {
+			break
+		}
+		switch s.kind {
+		case scopeEscapable:
+			escapableScopeTokens.retire(s.token)
+			C.napi_close_escapable_handle_scope(C.napi_env(env), C.napi_escapable_handle_scope(s.engine))
+		default:
+			handleScopeTokens.retire(s.token)
+			C.napi_close_handle_scope(C.napi_env(env), C.napi_handle_scope(s.engine))
+		}
+		n++
+	}
+	if n > 0 {
+		fmt.Fprintf(os.Stderr, "node-api: a callback returned with %d handle scope(s) still open; "+
+			"closed them (Node.js aborts the process otherwise)\n", n)
+	}
+	return n
 }
 
 // ---- references -------------------------------------------------------------

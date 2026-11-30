@@ -416,11 +416,11 @@ its own import library.
   Note that `napi_close_handle_scope`'s counter **only prevents underflow** (it
   returns `napi_handle_scope_mismatch` only when `open_handle_scopes == 0`), so
   with another scope still on the stack it cannot stop a double close — which is
-  exactly the easiest misuse to write. The binding's answer is a live set per
-  handle family (`liveRefs`, `liveDeferreds`, `asyncContexts`,
-  `asyncCleanupLive`, `liveHandleScopes`, `liveEscapableScopes`), checked
-  **before** anything is handed to the engine, returning `napi_invalid_arg` on a
-  hit. The cost is one map operation per handle scope (~20ns uncontended),
+  exactly the easiest misuse to write. The binding's answer is a token set per
+  handle family (`refTokens`, `deferredTokens`, `asyncContextTokens`,
+  `callbackScopeTokens`, `handleScopeTokens`, `escapableScopeTokens`,
+  `asyncCleanupTokens`), checked **before** anything is handed to the engine,
+  returning `napi_invalid_arg` on a hit. The cost is one map operation per handle scope (~20ns uncontended),
   negligible next to the cgo boundary itself, and the payoff is that misuse no
   longer corrupts the heap.
 - **`AsyncCleanupHookFunc` must close its own handshake.** The engine treats an
@@ -432,3 +432,29 @@ its own import library.
   after 5 seconds, and had to be killed with `SIGTERM`). The binding cannot paper
   over this — it can only guarantee that calling it is safe and that a repeat
   call returns an error; it cannot call it for you.
+- **A work item whose environment is shutting down is refused, not deleted, so
+  its box is not released.** The engine's part of an `AsyncWork` outlives the
+  environment that created it, and `napi_delete_async_work` on the survivor
+  releases a `v8::Global` that belongs to the destroyed isolate: measured as
+  SIGSEGV on Linux and macOS and `0xC0000028` on Windows, on Node.js 20, 22, 24
+  and 26, and identical from a hand-written C addon — so the engine's contract
+  is "delete the item before its environment goes away". `AsyncWork` therefore
+  records its environment and answers `napi_invalid_arg` from `Delete`, `Queue`
+  and `Cancel` once that environment has shut down. The cost: for a work item
+  that races an environment teardown, the box holding its callbacks (and
+  whatever they reference) stays allocated until the process ends. Making this
+  exact would need a signal for "the isolate is really gone", which lies later
+  than the cleanup hook the binding has; the conservative boundary is
+  deliberate, and leaking one box beats releasing an object of a dead isolate.
+- **A callback that returns with a handle scope open has it closed for it.**
+  Node.js checks after every callback that `open_handle_scopes` is what it was
+  before it and aborts the process when it moved (`js_native_api_v8.h:94`).
+  That included the documented error path: `CloseEscapableHandleScope` correctly
+  refuses a plain scope with `napi_invalid_arg`, and the process then died at the
+  end of the very callback that reported it — measured as SIGABRT on Linux and
+  macOS, `exit 134` (node's `ExitCode::Abort`, normalised on purpose) on
+  Windows. The trampolines now close what the callback left, innermost first, and
+  say so on stderr. The values in those scopes are dead once the callback
+  returns, so nothing that worked before stops working; the trade is that the
+  misuse is no longer fatal, and a caller who wants to treat it as a hard error
+  has nothing but that stderr line to observe it.

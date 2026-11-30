@@ -31,6 +31,32 @@ type AsyncWork struct {
 	handle unsafe.Pointer
 	box    unsafe.Pointer
 	state  atomic.Int32
+
+	// env is the environment that created the item, and owner is that
+	// environment's liveness record. A work item outlives the engine's part of
+	// it: when the environment is torn down the engine frees whatever belongs to
+	// its isolate, and napi_delete_async_work on the survivor then releases a
+	// v8::Global that belongs to a destroyed isolate. Measured: SIGSEGV on
+	// Linux/macOS, 0xC0000028 on Windows, every time. The record lets Delete,
+	// Queue and Cancel answer with an error instead of reaching the engine.
+	env   Env
+	owner *envRecord
+}
+
+// usableIn reports whether the item may still be handed to the engine for env.
+// It must be called before any of Queue, Cancel and Delete.
+func (w *AsyncWork) usableIn(op string) error {
+	if w.owner == nil {
+		return nil
+	}
+	if _, live := liveEnvs.Load(w.env); !live {
+		return &StatusError{
+			Code: StatusInvalidArg,
+			Message: "async work (" + op + ") outlived its environment: the environment shut down, so the engine's " +
+				"work item can no longer be touched (deleting it would release an object of a destroyed isolate)",
+		}
+	}
+	return nil
 }
 
 // Async work lifecycle states.
@@ -75,11 +101,16 @@ func NewAsyncWork(env Env, resourceName string, execute func(Env), complete func
 		return nil, errOf(env, Status(st))
 	}
 	w.handle = unsafe.Pointer(result)
+	w.env = env
+	w.owner = trackEnv(env) // registers the environment's shutdown hook
 	return w, nil
 }
 
 // Queue schedules the work item. It may only be called once per item.
 func (w *AsyncWork) Queue(env Env) error {
+	if err := w.usableIn("queue"); err != nil {
+		return err
+	}
 	switch w.state.Load() {
 	case asyncDeleted:
 		return &StatusError{Code: StatusInvalidArg, Message: "async work already deleted"}
@@ -97,6 +128,9 @@ func (w *AsyncWork) Queue(env Env) error {
 // Cancel attempts to cancel a queued (not yet running) work item. The
 // complete callback still runs, with a cancellation error.
 func (w *AsyncWork) Cancel(env Env) error {
+	if err := w.usableIn("cancel"); err != nil {
+		return err
+	}
 	switch w.state.Load() {
 	case asyncDeleted:
 		return &StatusError{Code: StatusInvalidArg, Message: "async work already deleted"}
@@ -113,7 +147,17 @@ func (w *AsyncWork) Cancel(env Env) error {
 // (including from inside its own complete callback) or if it was never
 // queued; it is not legal while the work is still queued, and it is not
 // idempotent — the engine's handle is gone afterwards.
+//
+// It is also not legal once the environment that created the item has shut
+// down, and that case is reported as an error rather than forwarded: the
+// engine keeps the work item alive past its environment, and deleting it there
+// releases a v8::Global of a destroyed isolate (SIGSEGV on Linux/macOS,
+// 0xC0000028 on Windows, measured). The item is gone at that point anyway;
+// there is nothing left to free.
 func (w *AsyncWork) Delete(env Env) error {
+	if err := w.usableIn("delete"); err != nil {
+		return err
+	}
 	switch w.state.Load() {
 	case asyncDeleted:
 		return &StatusError{Code: StatusInvalidArg, Message: "async work already deleted"}

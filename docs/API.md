@@ -117,7 +117,7 @@ identity" section of `docs/DESIGN.md`. Do not pass these values to raw C calls.
 | Function | Notes |
 |---|---|
 | `CreatePromise` / `ResolveDeferred` / `RejectDeferred` / `IsPromise` | promises. A second settle returns `napi_invalid_arg` — the engine unconditionally `delete`s `deferred_ref`, which would be a use-after-free. |
-| `NewAsyncWork(env, name, execute, complete)` → `Queue/Cancel/Delete` | libuv thread pool (`execute` runs on a pool thread: **pure Go only**). The `idle/queued/done/deleted` state machine makes "delete after queue", "double delete" and "queue after delete" return errors instead of crashing. |
+| `NewAsyncWork(env, name, execute, complete)` → `Queue/Cancel/Delete` | libuv thread pool (`execute` runs on a pool thread: **pure Go only**). The `idle/queued/done/deleted` state machine makes "delete after queue", "double delete" and "queue after delete" return errors instead of crashing, and the item is refused once the environment that created it has shut down (`napi_invalid_arg`) rather than releasing a `v8::Global` of a destroyed isolate. See the note on leaking that box in `DESIGN.md`. |
 | `AsyncInit` / `AsyncDestroy` / `MakeCallback` | JS calls visible to `async_hooks`. `AsyncDestroy` only accepts a context produced by `AsyncInit` that has not been destroyed. `MakeCallback` and `OpenCallbackScope` validate the context too, so passing a destroyed one returns `napi_invalid_arg` instead of attributing the work to whatever later object reused the address. |
 | `OpenCallbackScope` / `CloseCallbackScope` | call scope outside a callback. A second close returns `napi_callback_scope_mismatch` — the engine's counter cannot catch closing the wrong one when two scopes are open. |
 
